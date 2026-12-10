@@ -14191,6 +14191,28 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     },
   );
 
+  it.each([
+    ["keeps waiting", 5, "queued", null],
+    ["ends terminally", 61, "failed", CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE],
+  ] as const)(
+    "%s when a claim cannot verify an automatic source after %i minutes",
+    async (_label, minutes, status, errorCode) => {
+      const source = await seedCommittedChatControlStop();
+      const child = await seedChatAutomaticChild(source);
+      await db.update(heartbeatRuns)
+        .set({ contextSnapshot: { issueId: randomUUID() } })
+        .where(eq(heartbeatRuns.id, source.runId));
+      await db.update(heartbeatRuns)
+        .set({ createdAt: new Date(Date.now() - minutes * 60_000) })
+        .where(eq(heartbeatRuns.id, child.runId));
+      const heartbeat = heartbeatService(db);
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      expect(await heartbeat.getRun(child.runId)).toMatchObject({ status, errorCode });
+      expect(mockAdapterExecute).not.toHaveBeenCalled();
+    },
+  );
+
   it("checks an automatic continuation that names no retry source against the task's previous run", async () => {
     const source = await seedCommittedChatControlStop();
     const child = await seedChatAutomaticChild(source);

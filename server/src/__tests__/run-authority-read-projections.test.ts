@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -64,6 +64,21 @@ describe.skipIf(!support.supported)("run authority read projections", () => {
     expect(reads).toHaveLength(4);
     expect(Buffer.byteLength(JSON.stringify(reads))).toBeLessThan(2048);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)))[0]).toEqual(f.run);
+  });
+
+  it("follows an automatic retry chain longer than 64 runs to its source", async () => {
+    const f = await fixture();
+    let sourceRunId = f.run.id;
+    for (let hop = 0; hop < 70; hop++) {
+      const wakeupRequestId = randomUUID();
+      await db.insert(agentWakeupRequests).values({ id: wakeupRequestId, companyId: f.companyId, agentId: f.agentId,
+        source: "automation", requestedByActorType: "system", reason: "transient_failure_retry" });
+      const [retry] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+        retryOfRunId: sourceRunId, wakeupRequestId, contextSnapshot: { issueId: f.issueId } }).returning();
+      sourceRunId = retry.id;
+    }
+    const scope = { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, sourceRunId };
+    expect(await readChatControlRecoveryStop(db, scope)).toEqual({ kind: "clear" });
   });
 
   it("refreshes instruction identity and membership without loading execution payloads", async () => {

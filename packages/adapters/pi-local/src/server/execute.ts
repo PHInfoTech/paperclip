@@ -677,7 +677,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         return notes;
       })();
 
-      const buildArgs = (sessionFile: string, userPrompt: string): string[] => {
+      const buildArgs = (sessionFile: string): string[] => {
         const args: string[] = [];
 
         // Use JSON mode for structured output with print mode (non-interactive)
@@ -698,9 +698,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (extraArgs.length > 0) args.push(...extraArgs);
         args.push("--extension", attributionExtensionPath);
         if (mcpExtension) args.push("--extension", mcpExtension.extensionPath);
-
-        // Add the user prompt as the last argument
-        args.push(userPrompt);
 
         return args;
       };
@@ -742,7 +739,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           sessionHandoffChars: sessionHandoffNote.length,
           heartbeatPromptChars: attemptRenderedHeartbeatPrompt.length,
         };
-        const args = buildArgs(sessionFile, userPrompt);
+        const args = buildArgs(sessionFile);
         if (onMeta) {
           await onMeta({
             adapterType: "pi_local",
@@ -797,6 +794,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           onProcessStopped: providerStop.beginInvocation(),
           cwd,
           env: executionTargetIsRemote ? env : runtimeEnv,
+          // Sent on stdin: Linux caps one argv entry at 128 KiB (spawn E2BIG),
+          // and a wake prompt carrying a long comment thread is larger.
+          stdin: userPrompt,
           timeoutSec,
           graceSec,
           onSpawn,

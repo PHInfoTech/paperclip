@@ -93,6 +93,52 @@ describe("pi_local execute", () => {
     }
   });
 
+  it("sends a prompt larger than one argv entry may be on stdin", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-pi-stdin-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "pi");
+    const capturePath = path.join(root, "stdin.txt");
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.writeFile(commandPath, `#!/usr/bin/env node
+if (process.argv.includes("--list-models")) {
+  console.log("provider  model");
+  console.log("google    gemini-3-flash-preview");
+  process.exit(0);
+}
+require("node:fs").writeFileSync(${JSON.stringify(capturePath)}, require("node:fs").readFileSync(0, "utf8"));
+console.log(JSON.stringify({ type: "agent_end", messages: [] }));
+`, "utf8");
+    await fs.chmod(commandPath, 0o755);
+
+    const previousHome = process.env.HOME;
+    process.env.HOME = root;
+    const prompt = "x".repeat(200_000);
+
+    try {
+      const result = await execute({
+        runId: "run-pi-large-prompt",
+        agent: { id: "agent-1", companyId: "company-1", name: "Pi Agent", adapterType: "pi_local", adapterConfig: {} },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          command: commandPath,
+          cwd: workspace,
+          model: "google/gemini-3-flash-preview",
+          bootstrapPromptTemplate: prompt,
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(await fs.readFile(capturePath, "utf8")).toContain(prompt);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("prepends installed skill bin/ dirs to the spawned Pi child PATH", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-pi-path-"));
     const workspace = path.join(root, "workspace");

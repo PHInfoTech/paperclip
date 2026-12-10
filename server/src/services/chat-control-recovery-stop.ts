@@ -65,7 +65,9 @@ export function readChatControlRecoveryAdmission(
     return "invalid";
   return value.phase;
 }
-const MAX_ANCESTRY = 64;
+// A cost bound, not the cycle guard (`seen` is). Provider-limit and transient
+// retries build chains of well over 64 runs on one task.
+const MAX_ANCESTRY = 512;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)

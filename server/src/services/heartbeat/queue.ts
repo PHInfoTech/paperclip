@@ -302,6 +302,8 @@ const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
 ]);
 
 
+const UNVERIFIED_CLAIM_MAX_WAIT_MS = 60 * 60_000;
+
 export function shouldRequireIssueCommentForWake(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
@@ -792,7 +794,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(eq(heartbeatRuns.id, current.id));
           return onClear(tx as unknown as Db);
         }
-        if (proof.kind === "unresolved" && stage === "claim") return null;
+        // Unverified at claim may be a commit race, so wait for it, but not for
+        // ever: a queued run holds the task's execution lock. Past the bound it
+        // takes the same terminal outcome as at dispatch.
+        if (
+          proof.kind === "unresolved" &&
+          stage === "claim" &&
+          Date.now() - current.createdAt.getTime() < UNVERIFIED_CLAIM_MAX_WAIT_MS
+        )
+          return null;
         const now = new Date();
         const stopped = proof.kind === "stopped";
         const code = stopped

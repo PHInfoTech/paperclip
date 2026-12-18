@@ -2,10 +2,21 @@ import { readProcessStartedAt } from "./hot-restart.js";
 import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
 import { runUsedConversationAdapter } from "./conversation-continuation.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
+
+/** A cancelled run that never recorded a provider execution start cannot have an
+ * outstanding process, even when its adapter type is not recoverable from the
+ * row. Missing launch evidence is the same proof admission already relies on. */
+async function runsWithExecutionStartEvidence(db: Db, runIds: string[]) {
+  if (!runIds.length) return new Set<string>();
+  const rows = await db.select({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents)
+    .where(and(inArray(heartbeatRunEvents.runId, runIds), executionStartedEventPredicate()));
+  return new Set(rows.map(row => row.runId));
+}
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
@@ -26,6 +37,11 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
   const coordinators = await db.select().from(nativeRunFinalizations)
     .where(inArray(nativeRunFinalizations.runId, runIds));
   const now = new Date();
+  const legacyStopCandidates = runs.filter(run => run.status === "cancelled" && Boolean(run.startedAt) &&
+    run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
+    (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
+    run.executionStage === "settled");
+  const executionStartedRuns = await runsWithExecutionStartEvidence(db, legacyStopCandidates.map(run => run.id));
   const abandoned = coordinators.filter(row => row.leaseOwner);
   if (abandoned.some(row => !row.leaseExpiresAt || row.leaseExpiresAt > now || row.resultId ||
       runs.find(run => run.id === row.runId)?.status !== "cancelled")) return "native_finalization_owned";
@@ -63,7 +79,8 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "native_stop_unproven";
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
-        !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
+        !(run.executionStage === "settled" &&
+          (!await runUsedConversationAdapter(db, run) || !executionStartedRuns.has(run.id))) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "legacy_stop_unproven";
   }
   // Release an expired owner only after its cancelled execution has stop proof.

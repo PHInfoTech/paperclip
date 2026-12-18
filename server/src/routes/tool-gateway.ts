@@ -510,6 +510,43 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
     }
   });
 
+  // Renews the run-scoped bearer a long-running agent uses for its assigned MCP
+  // server. Only the run's own signed JWT may call it, and the replacement is
+  // minted for the same gateway and run - never a different run or agent.
+  router.post("/tool-gateway/gateway-tokens/refresh", async (req, res) => {
+    try {
+      if (req.actor?.type !== "agent" || req.actor.source !== "agent_jwt") {
+        throw new ToolGatewayHttpError(403,
+          "A run-scoped gateway token can only be refreshed by the signed run that owns it",
+          "gateway_token_run_context_invalid");
+      }
+      const { agentId, companyId, runId } = req.actor;
+      if (!agentId || !companyId || !runId) {
+        throw new ToolGatewayHttpError(403,
+          "A run-scoped gateway token can only be refreshed by the signed run that owns it",
+          "gateway_token_run_context_invalid");
+      }
+      const gatewayPublicId = typeof req.body?.gatewayPublicId === "string"
+        ? req.body.gatewayPublicId.trim()
+        : "";
+      if (!gatewayPublicId) {
+        throw new ToolGatewayHttpError(422,
+          "gatewayPublicId is required",
+          "gateway_public_id_required");
+      }
+      const refreshed = await toolGateway.refreshRunScopedGatewayToken({
+        companyId,
+        agentId,
+        runId,
+        gatewayPublicId,
+      });
+      // The value is delivered once, to the still-running client that owns it.
+      res.status(201).set("Cache-Control", "no-store").json(refreshed);
+    } catch (err) {
+      sendGatewayError(res, err);
+    }
+  });
+
   router.post("/tool-gateway/gateway-tokens/:tokenId/reveal", async (req, res) => {
     try {
       assertBoardOrAgent(req);

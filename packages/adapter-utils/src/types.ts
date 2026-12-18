@@ -197,6 +197,16 @@ export interface AdapterRuntimeMcpServer {
   url: string;
   token: string;
   connectionId: string;
+  /**
+   * Authenticated endpoint that mints a replacement bearer for this
+   * run-scoped server. The client calls it with the run's own JWT, so a long
+   * run can keep its assigned tools after the embedded token expires.
+   */
+  refreshUrl?: string;
+  /** Gateway public id the refresh endpoint mints a token for. */
+  gatewayPublicId?: string;
+  /** ISO-8601 expiry of `token`, so a client can refresh before it is rejected. */
+  expiresAt?: string;
 }
 
 export interface AdapterRuntimeMcpAccess {

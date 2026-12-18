@@ -92,7 +92,7 @@ import {
   secretService,
   type MissingRuntimeBinding,
 } from "../secrets.js";
-import { createToolGatewayService } from "../tool-gateway.js";
+import { createToolGatewayService, RUN_SCOPED_GATEWAY_TOKEN_TTL_MS } from "../tool-gateway.js";
 import { toolAccessService } from "../tool-access.js";
 import {
   buildDocumentReviewContext,
@@ -126,19 +126,6 @@ import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-loc
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
-
-/**
- * Lifetime of a run-scoped MCP gateway token. The expiry is a hygiene bound,
- * not the authorization control: every call rechecks that the bound heartbeat
- * run is still `running` (`ACTIVE_GATEWAY_RUN_STATUSES`), and the token is
- * revoked when the run terminates (`revokeHeartbeatRunGatewayTokens`) or when
- * dispatch fails. A one-hour bound therefore cut long runs off mid-work: 45
- * runs across 9 agents lost every assigned MCP tool after 60 minutes. Runs of
- * 8-12 hours are rare but real, so the cap is a full day - long enough for any
- * completed run, while a wedged run still cannot keep its token indefinitely.
- * A refreshable token removes the cap entirely; that is a follow-up.
- */
-const RUN_SCOPED_GATEWAY_TOKEN_TTL_MS = 24 * 60 * 60 * 1_000;
 
 export const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
 
@@ -1233,12 +1220,18 @@ export async function buildPaperclipRuntimeMcpServers(input: {
     actor: { agentId: input.agent.id },
   });
 
+  const apiBaseUrl = paperclipApiBaseUrl();
   return [
     {
       name: ASSIGNED_MCP_SERVER_NAME,
-      url: `${paperclipApiBaseUrl()}/mcp/gateways/${gateway!.gatewayPublicId}`,
+      url: `${apiBaseUrl}/mcp/gateways/${gateway!.gatewayPublicId}`,
       token: token.token,
       connectionId: `assignment:${assignmentDigest}`,
+      // The adapter may replace an expired bearer through this run-authenticated
+      // endpoint instead of losing every assigned tool mid-run.
+      refreshUrl: `${apiBaseUrl}/api/tool-gateway/gateway-tokens/refresh`,
+      gatewayPublicId: gateway!.gatewayPublicId,
+      expiresAt: token.expiresAt ? new Date(token.expiresAt).toISOString() : undefined,
     },
   ];
 }

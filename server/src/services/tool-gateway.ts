@@ -358,6 +358,19 @@ const MCP_RESULT_FRAMING_BYTES = Buffer.byteLength(
   `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: `paperclip-tool-${randomUUID()}-version`, result: {} })}`, "utf8") - "{}".length;
 export const GOOGLE_WORKSPACE_REST_MAX_RESULT_BYTES = MAX_REMOTE_MCP_RESPONSE_BYTES - MCP_RESULT_FRAMING_BYTES;
 const ACTIVE_GATEWAY_RUN_STATUSES = new Set(["running"]);
+/**
+ * Lifetime of a run-scoped MCP gateway token. The expiry is a hygiene bound,
+ * not the authorization control: every call rechecks that the bound heartbeat
+ * run is still `running` (`ACTIVE_GATEWAY_RUN_STATUSES`), and the token is
+ * revoked when the run terminates (`revokeHeartbeatRunGatewayTokens`) or when
+ * dispatch fails. A one-hour bound cut long runs off mid-work: 45 runs across
+ * 9 agents lost every assigned MCP tool after 60 minutes. Runs of 8-12 hours
+ * are rare but real, so the cap is a full day - long enough for any completed
+ * run, while a wedged run still cannot keep its token indefinitely.
+ * `refreshRunScopedGatewayToken` lets a live run replace an expired token, so
+ * this value can be shortened once that refresh path is verified in deploy.
+ */
+export const RUN_SCOPED_GATEWAY_TOKEN_TTL_MS = 24 * 60 * 60 * 1_000;
 // A tool listing decides access for every tool in the company. The decisions
 // of one listing share a read cache, so this cap only limits how many of them
 // (and their uncached reads, such as rate-limit counters) run at the same time.
@@ -11665,6 +11678,138 @@ export function createToolGatewayService(
     async createNamedGatewayToken(input: NamedGatewayTokenInput): Promise<ToolMcpGatewayTokenCreated> {
       const { row, token } = await insertNamedGatewayToken(input, false);
       return { ...toGatewayToken(row), token };
+    },
+
+    /**
+     * Mint a replacement bearer for an expired run-scoped gateway token.
+     *
+     * The caller is the run itself: the route only admits a signed agent JWT
+     * whose `run_id` matches, so a token can never be refreshed for a run the
+     * caller does not own. The replacement keeps the same binding and action
+     * set as the token it replaces, and a token that was explicitly revoked is
+     * never resurrected - an expired bearer is renewable, a revoked one is not.
+     */
+    async refreshRunScopedGatewayToken(input: {
+      companyId: string;
+      agentId: string;
+      runId: string | null | undefined;
+      gatewayPublicId: string;
+    }): Promise<ToolMcpGatewayTokenCreated & { gatewayPublicId: string }> {
+      const runId = input.runId?.trim();
+      if (!runId || !uuidPattern.test(runId)) {
+        throw new ToolGatewayHttpError(403,
+          "A gateway token can only be refreshed for the authenticated run",
+          "gateway_token_run_context_invalid");
+      }
+      const [run] = await db.select({
+        companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId,
+        status: heartbeatRuns.status,
+      }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, runId),
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.agentId, input.agentId),
+      )).limit(1);
+      if (!run) {
+        throw new ToolGatewayHttpError(403,
+          "A gateway token can only be refreshed for the authenticated run",
+          "gateway_token_run_context_invalid");
+      }
+      if (!ACTIVE_GATEWAY_RUN_STATUSES.has(run.status)) {
+        throw new ToolGatewayHttpError(403,
+          "The run is no longer running, so its gateway token cannot be refreshed",
+          "gateway_token_run_inactive");
+      }
+      const [gateway] = await db.select().from(toolMcpGateways).where(and(
+        eq(toolMcpGateways.companyId, input.companyId),
+        eq(toolMcpGateways.gatewayPublicId, input.gatewayPublicId),
+      )).limit(1);
+      if (!gateway) {
+        throw new ToolGatewayHttpError(404, "MCP gateway not found", "gateway_not_found");
+      }
+      if (gateway.status !== "active" || gateway.archivedAt) {
+        throw new ToolGatewayHttpError(403,
+          "The MCP gateway is disabled, so its tokens cannot be refreshed",
+          "gateway_disabled");
+      }
+      // Only the gateway this agent's run was provisioned with may be refreshed;
+      // an unbound (shared) gateway is not a run-scoped credential and has no
+      // run token to renew.
+      if (gateway.agentId !== input.agentId) {
+        throw new ToolGatewayHttpError(403,
+          "The gateway is not bound to the authenticated run's agent",
+          "gateway_token_run_context_invalid");
+      }
+      // Native assignment provenance must still be intact, exactly as named
+      // gateway authentication checks it. A profile edited after dispatch must
+      // not silently widen or move the credential.
+      const [profile] = await db.select({
+        profileKey: toolProfiles.profileKey,
+        status: toolProfiles.status,
+        source: sql<string | null>`${toolProfiles.metadata}->>'source'`,
+        profileAgentId: sql<string | null>`${toolProfiles.metadata}->>'agentId'`,
+        assignmentDigest: sql<string | null>`${toolProfiles.metadata}->>'assignmentDigest'`,
+      }).from(toolProfiles).where(and(
+        eq(toolProfiles.id, gateway.profileId),
+        eq(toolProfiles.companyId, gateway.companyId),
+      )).limit(1);
+      const metadata = gateway.metadata;
+      const nativeAssignment = Object.hasOwn(metadata ?? {}, "nativeRuntimeAssignmentDigest") ||
+        profile?.profileKey.startsWith("native:") || profile?.source === "paperclip_runner";
+      if (!nativeAssignment) {
+        // Only the aggregate run-scoped assignment is renewable here. A shared
+        // gateway client has no run token to continue, and refreshing it would
+        // mint a credential the run was never provisioned with.
+        throw new ToolGatewayHttpError(403,
+          "Only a run-scoped assignment gateway can be refreshed",
+          "gateway_token_run_context_invalid");
+      }
+      const owner = metadata?.agentId;
+      const digest = metadata?.nativeRuntimeAssignmentDigest;
+      if (typeof owner !== "string" || owner !== input.agentId ||
+          typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest) ||
+          profile?.status !== "active" || profile.source !== "paperclip_runner" ||
+          profile.profileAgentId !== owner || profile.assignmentDigest !== digest) {
+        throw new ToolGatewayHttpError(403,
+          "The gateway's run-scoped assignment provenance is no longer valid",
+          "gateway_token_run_context_invalid");
+      }
+      const previousTokens = await db.select({
+        name: toolMcpGatewayTokens.name,
+        clientLabel: toolMcpGatewayTokens.clientLabel,
+        ownerNote: toolMcpGatewayTokens.ownerNote,
+        allowedActions: toolMcpGatewayTokens.allowedActions,
+        revokedAt: toolMcpGatewayTokens.revokedAt,
+        createdAt: toolMcpGatewayTokens.createdAt,
+      }).from(toolMcpGatewayTokens).where(and(
+        eq(toolMcpGatewayTokens.companyId, input.companyId),
+        eq(toolMcpGatewayTokens.gatewayId, gateway.id),
+        eq(toolMcpGatewayTokens.subjectType, "heartbeat_run"),
+        eq(toolMcpGatewayTokens.subjectId, runId),
+      )).orderBy(desc(toolMcpGatewayTokens.createdAt));
+      if (previousTokens.some((row) => row.revokedAt)) {
+        // Expiry is recoverable; an explicit revocation (run teardown, failed
+        // dispatch, an operator cutting access) is final for this run.
+        throw new ToolGatewayHttpError(403,
+          "This run's gateway token was revoked and cannot be refreshed",
+          "gateway_token_revoked");
+      }
+      const previous = previousTokens[0];
+      const { row, token } = await insertNamedGatewayToken({
+        companyId: input.companyId,
+        gatewayId: gateway.id,
+        body: {
+          name: previous?.name ?? `Run ${runId.slice(0, 8)}`,
+          subjectType: "heartbeat_run",
+          subjectId: runId,
+          clientLabel: previous?.clientLabel ?? "paperclip heartbeat run",
+          ownerNote: previous?.ownerNote ?? `Short-lived runtime MCP token for heartbeat run ${runId}.`,
+          allowedActions: previous?.allowedActions ?? ["tools/list", "tools/call"],
+          expiresAt: new Date(Date.now() + RUN_SCOPED_GATEWAY_TOKEN_TTL_MS),
+        },
+        actor: { agentId: input.agentId },
+      }, false);
+      return { ...toGatewayToken(row), token, gatewayPublicId: gateway.gatewayPublicId };
     },
 
     /**

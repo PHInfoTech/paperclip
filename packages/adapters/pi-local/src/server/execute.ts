@@ -359,7 +359,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         await onLog("stderr", "[paperclip] Paperclip-managed MCP servers are not delivered to remote Pi execution targets.\n");
       } else {
         mcpExtension = await preparePiMcpExtension(runtimeMcpServers);
-        mcpToolNames = await discoverPiMcpToolNames(mcpExtension.extensionPath);
+        mcpToolNames = await discoverPiMcpToolNames(mcpExtension.extensionPath, { runToken: authToken });
         await onLog("stdout", `[paperclip] Exposing ${mcpToolNames.length} tool(s) from ${runtimeMcpServers.length} Paperclip-managed MCP server(s) to Pi through an extension.\n`);
       }
     }

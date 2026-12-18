@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { mcpGatewayProtocolRoutes } from "../routes/tool-gateway.js";
+import { mcpGatewayProtocolRoutes, toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -28,7 +28,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { buildPaperclipRuntimeMcpServers, createManagedMcpRunConfig } from "../services/heartbeat.js";
-import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { createToolGatewayService, RUN_SCOPED_GATEWAY_TOKEN_TTL_MS, ToolGatewayHttpError } from "../services/tool-gateway.js";
 
 import { toolAccessService } from "../services/tool-access.js";
 
@@ -276,6 +276,108 @@ describeEmbeddedPostgres("heartbeat runtime MCP servers", () => {
     }
     return seeded;
   }
+
+  it("refreshes an expired run-scoped token for the run that owns it", async () => {
+    const [owner] = await seedAssignedAgents(1);
+    const [server] = await buildPaperclipRuntimeMcpServers({ db, agent: owner!.agent, runId: owner!.run.id });
+    const [gateway] = await db.select().from(toolMcpGateways);
+    expect(server!.refreshUrl).toMatch(/\/api\/tool-gateway\/gateway-tokens\/refresh$/);
+    expect(server!.gatewayPublicId).toBe(gateway!.gatewayPublicId);
+    expect(new Date(server!.expiresAt!).getTime()).toBeGreaterThan(Date.now());
+    const service = createToolGatewayService(db);
+    const app = express().use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "agent", agentId: owner!.agent.id, companyId: owner!.agent.companyId,
+        runId: owner!.run.id, source: "agent_jwt" } as Express.Request["actor"];
+      next();
+    });
+    app.use("/api", toolGatewayRoutes(db, service));
+    // Simulate the expiry cleanup deleting the embedded token: refresh must
+    // still work while the run is live, and it must not need the old row.
+    await db.delete(toolMcpGatewayTokens).where(eq(toolMcpGatewayTokens.subjectId, owner!.run.id));
+
+    const before = Date.now();
+    const response = await request(app).post("/api/tool-gateway/gateway-tokens/refresh")
+      .send({ gatewayPublicId: gateway!.gatewayPublicId });
+    expect(response.status).toBe(201);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.body.token).toMatch(/^pcgw_/);
+    expect(new Date(response.body.expiresAt).getTime())
+      .toBeGreaterThanOrEqual(before + RUN_SCOPED_GATEWAY_TOKEN_TTL_MS - 60_000);
+    await expect(service.initializeNamedGatewayProtocol({ gatewayId: gateway!.id, bearerToken: response.body.token }))
+      .resolves.toMatchObject({ agentId: owner!.agent.id, runId: owner!.run.id });
+  });
+
+  it("refuses to refresh another agent's, another non-live run's, or an agent-key's token", async () => {
+    const [owner, other] = await seedAssignedAgents(2);
+    await buildPaperclipRuntimeMcpServers({ db, agent: owner!.agent, runId: owner!.run.id });
+    const [gateway] = await db.select().from(toolMcpGateways);
+    const service = createToolGatewayService(db);
+    const post = async (actor: Express.Request["actor"]) => {
+      const app = express().use(express.json());
+      app.use((req, _res, next) => { req.actor = actor; next(); });
+      app.use("/api", toolGatewayRoutes(db, service));
+      return await request(app).post("/api/tool-gateway/gateway-tokens/refresh")
+        .send({ gatewayPublicId: gateway!.gatewayPublicId });
+    };
+    const agentActor = (agentId: string, runId: string, source = "agent_jwt") => ({
+      type: "agent", agentId, companyId: owner!.agent.companyId, runId, source,
+    }) as Express.Request["actor"];
+
+    const otherAgent = await post(agentActor(other!.agent.id, other!.run.id));
+    expect(otherAgent.status).toBe(403);
+    expect(otherAgent.body).toMatchObject({ reasonCode: "gateway_token_run_context_invalid" });
+
+    // A non-JWT agent key can claim a run id in a header; it must not refresh.
+    const agentKey = await post(agentActor(owner!.agent.id, owner!.run.id, "agent_key"));
+    expect(agentKey.status).toBe(403);
+    expect(agentKey.body).toMatchObject({ reasonCode: "gateway_token_run_context_invalid" });
+
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, owner!.run.id));
+    const finished = await post(agentActor(owner!.agent.id, owner!.run.id));
+    expect(finished.status).toBe(403);
+    expect(finished.body).toMatchObject({ reasonCode: "gateway_token_run_inactive" });
+
+    expect(await db.select().from(toolMcpGatewayTokens)
+      .where(eq(toolMcpGatewayTokens.subjectId, other!.run.id))).toHaveLength(0);
+  });
+
+  it("does not resurrect a revoked run token or refresh a disabled gateway", async () => {
+    const [owner] = await seedAssignedAgents(1);
+    await buildPaperclipRuntimeMcpServers({ db, agent: owner!.agent, runId: owner!.run.id });
+    const [gateway] = await db.select().from(toolMcpGateways);
+    const service = createToolGatewayService(db);
+    const post = async () => {
+      const app = express().use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "agent", agentId: owner!.agent.id, companyId: owner!.agent.companyId,
+          runId: owner!.run.id, source: "agent_jwt" } as Express.Request["actor"];
+        next();
+      });
+      app.use("/api", toolGatewayRoutes(db, service));
+      return await request(app).post("/api/tool-gateway/gateway-tokens/refresh")
+        .send({ gatewayPublicId: gateway!.gatewayPublicId });
+    };
+
+    await db.update(toolMcpGatewayTokens).set({ revokedAt: new Date() })
+      .where(eq(toolMcpGatewayTokens.subjectId, owner!.run.id));
+    const revoked = await post();
+    expect(revoked.status).toBe(403);
+    expect(revoked.body).toMatchObject({ reasonCode: "gateway_token_revoked" });
+
+    await db.update(toolMcpGatewayTokens).set({ revokedAt: null })
+      .where(eq(toolMcpGatewayTokens.subjectId, owner!.run.id));
+    // A gateway whose run-scoped provenance was cleared is not renewable, even
+    // while the run is live and the gateway still belongs to the agent.
+    await db.update(toolMcpGateways).set({ metadata: {} }).where(eq(toolMcpGateways.id, gateway!.id));
+    const notScoped = await post();
+    expect(notScoped.status).toBe(403);
+    expect(notScoped.body).toMatchObject({ reasonCode: "gateway_token_run_context_invalid" });
+    await db.update(toolMcpGateways).set({ status: "disabled" }).where(eq(toolMcpGateways.id, gateway!.id));
+    const disabled = await post();
+    expect(disabled.status).toBe(403);
+    expect(disabled.body).toMatchObject({ reasonCode: "gateway_disabled" });
+  });
 
   it("rejects another agent's run token on a run-scoped gateway", async () => {
     const [owner, other] = await seedAssignedAgents(2);

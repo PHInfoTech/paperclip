@@ -163,11 +163,14 @@ describeEmbeddedPostgres("heartbeat runtime MCP servers", () => {
     });
     const tokens = await db.select().from(toolMcpGatewayTokens);
     expect(tokens).toHaveLength(2);
+    // A run-scoped token must outlive a day of work: the 60-minute bound cut
+    // every run longer than an hour off from its assigned MCP tools (KII-1301).
+    const expectedTtlMs = 24 * 60 * 60 * 1000;
     for (const token of tokens) {
       expect(token.subjectType).toBe("heartbeat_run");
       expect(token.subjectId).toMatch(/^[0-9a-f-]{36}$/);
-      expect(token.expiresAt!.getTime()).toBeGreaterThanOrEqual(before + 59 * 60 * 1000);
-      expect(token.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now() + 61 * 60 * 1000);
+      expect(token.expiresAt!.getTime()).toBeGreaterThanOrEqual(before + expectedTtlMs - 60 * 1000);
+      expect(token.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now() + expectedTtlMs + 60 * 1000);
     }
     expect(JSON.stringify(tokens)).not.toContain(first[0]!.token);
 
@@ -422,6 +425,13 @@ describeEmbeddedPostgres("heartbeat runtime MCP servers", () => {
     const managed = await createManagedMcpRunConfig({ db, agent: other!.agent, runId: other!.run.id,
       config: {}, projectId: null, issueId: null });
     expect(managed?.gateways.map((entry) => entry.id)).toEqual([shared.id]);
+    // The managed-local-adapter path mints through the same helper and must
+    // carry the same run-scoped lifetime as the aggregate path above.
+    const managedTokens = await db.select().from(toolMcpGatewayTokens)
+      .where(eq(toolMcpGatewayTokens.subjectId, other!.run.id));
+    expect(managedTokens).toHaveLength(1);
+    expect(managedTokens[0]!.expiresAt!.getTime()).toBeGreaterThanOrEqual(Date.now() + 24 * 60 * 60 * 1000 - 60 * 1000);
+    expect(managedTokens[0]!.expiresAt!.getTime()).toBeLessThanOrEqual(Date.now() + 24 * 60 * 60 * 1000 + 60 * 1000);
     const token = await service.createNamedGatewayToken({
       companyId: owner!.agent.companyId, gatewayId: shared.id,
       body: { name: "Shared run", subjectType: "heartbeat_run", subjectId: other!.run.id, clientLabel: "Runtime MCP test client", ownerNote: "",

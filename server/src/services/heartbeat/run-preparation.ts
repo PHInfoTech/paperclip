@@ -127,6 +127,19 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 
 const EXTERNAL_ATTACHMENT_OMISSIONS_KEY = "externalAttachmentOmissions";
 
+/**
+ * Lifetime of a run-scoped MCP gateway token. The expiry is a hygiene bound,
+ * not the authorization control: every call rechecks that the bound heartbeat
+ * run is still `running` (`ACTIVE_GATEWAY_RUN_STATUSES`), and the token is
+ * revoked when the run terminates (`revokeHeartbeatRunGatewayTokens`) or when
+ * dispatch fails. A one-hour bound therefore cut long runs off mid-work: 45
+ * runs across 9 agents lost every assigned MCP tool after 60 minutes. Runs of
+ * 8-12 hours are rare but real, so the cap is a full day - long enough for any
+ * completed run, while a wedged run still cannot keep its token indefinitely.
+ * A refreshable token removes the cap entirely; that is a follow-up.
+ */
+const RUN_SCOPED_GATEWAY_TOKEN_TTL_MS = 24 * 60 * 60 * 1_000;
+
 export const PAPERCLIP_WAKE_PAYLOAD_KEY = "paperclipWake";
 
 const PAPERCLIP_AGENT_MESSAGE_KEY = "paperclipAgentMessage";
@@ -1215,7 +1228,7 @@ export async function buildPaperclipRuntimeMcpServers(input: {
       clientLabel: `${input.agent.name} heartbeat run`,
       ownerNote: `Short-lived runtime MCP token for heartbeat run ${input.runId}.`,
       allowedActions: ["tools/list", "tools/call"],
-      expiresAt: new Date(Date.now() + 60 * 60 * 1_000),
+      expiresAt: new Date(Date.now() + RUN_SCOPED_GATEWAY_TOKEN_TTL_MS),
     },
     actor: { agentId: input.agent.id },
   });
@@ -1524,7 +1537,7 @@ export async function createManagedMcpRunConfig(input: {
   if (gateways.length === 0) return null;
 
   const service = createToolGatewayService(input.db);
-  const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+  const expiresAt = new Date(Date.now() + RUN_SCOPED_GATEWAY_TOKEN_TTL_MS);
   const managedGateways: ManagedMcpGatewayRunConfig["gateways"] = [];
   for (const gateway of gateways) {
     const token = await service.createNamedGatewayToken({

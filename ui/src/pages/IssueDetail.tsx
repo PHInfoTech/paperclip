@@ -1,6 +1,7 @@
 import { createUuid } from "@/lib/uuid";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { ExecutionBlockerHold } from "../components/ExecutionBlockerHold";
 import { NativeControllerContainmentRecovery } from "../components/IssueRecoveryActionCard";
 import { useIssueIdBatches } from "@/hooks/useIssueIdBatches";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
@@ -8344,6 +8345,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               showStatus={!issue.interruption && !issue.executionBlocker?.workspaceRecovery}
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               action={issue.activeRecoveryAction ?? null} />
+          )}
+          {resolvedDetailTab === "chat" && (!issue.interruption || issue.interruption.state === "resolved") && (
+            <ExecutionBlockerHold className={shellSectionClass} blocker={issue.executionBlocker}
+              hasActiveRecoveryAction={Boolean(issue.activeRecoveryAction)} />
           )}
           {resolvedDetailTab === "chat" && (
             <ExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy}

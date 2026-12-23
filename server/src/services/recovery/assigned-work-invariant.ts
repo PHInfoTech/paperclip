@@ -176,6 +176,10 @@ export type AssignedWorkFacts = {
   reviewPending: boolean;
   activeRecoveryAction: { cause: string; ownerType: string; resumeAt: Date | null;
     continuedBySweep?: boolean; id?: string } | null;
+  /** The same effective hold the status gate uses (executionBlockerPredicate):
+   * a recovery action, active or resolved, whose automatic replay is blocked.
+   * Only a person's reconciliation clears it, so no automatic retry applies. */
+  effectiveExecutionHold?: { cause: string; ownerType: string; id?: string } | null;
   /** A saved-work recovery the recovery queue still owes this task: the
    * task's saved files must be recovered before any run can start. */
   savedWorkRecovery?: SavedWorkRecoveryFact | null;
@@ -338,6 +342,8 @@ function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | nul
   if (facts.pauseHold || !facts.agent || !facts.agent.invokable) return "agent_paused";
   if (facts.sessionGoal === "paused") return "user_stop";
   if (facts.latestRun?.operatorStopped) return "user_stop";
+  // A resolved action with replay=blocked still holds the task: wait for a person.
+  if (facts.effectiveExecutionHold) return "board_confirmation";
   const action = facts.activeRecoveryAction;
   if (action) {
     const mapped = WAITING_RECOVERY_CAUSES[action.cause];

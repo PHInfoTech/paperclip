@@ -22,6 +22,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "../activ
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
+import { executionBlockerPredicate } from "../execution-blocker.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueService } from "../issues.js";
 import { legacyControllerOwnerStamp } from "../legacy-controller-lease.js";
@@ -205,6 +206,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     };
     const agentIds = [...new Set(issueRows.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
     const blockedRows = issueRows.filter(issue => issue.status === "blocked");
+    const holdRows = blockedRows.length ? await database.select({ issueId: issueRecoveryActions.sourceIssueId,
+      id: issueRecoveryActions.id, cause: issueRecoveryActions.cause, ownerType: issueRecoveryActions.ownerType })
+      .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+        inArray(issueRecoveryActions.sourceIssueId, blockedRows.map(issue => issue.id)), executionBlockerPredicate()))
+      .orderBy(desc(issueRecoveryActions.updatedAt)) : [];
+    const effectiveHolds = new Map<string, (typeof holdRows)[number]>();
+    for (const row of holdRows) if (!effectiveHolds.has(row.issueId)) effectiveHolds.set(row.issueId, row);
     const [activeRuns, latestRuns, wakes, chatWakes, nativePending, handoffs, goals, interactions, approvalRows,
       blockerRows, resolvedBlockerRows, childRows, actionMap, agentRows, companyRows, onboardingRows, blockActivity, interruptions,
       savedWorkRows] = await Promise.all([
@@ -459,6 +467,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           resumeAt: PROVIDER_LIMIT_CAUSES.includes(action.cause) && interruption?.nextRetryAt ? new Date(interruption.nextRetryAt) : null,
           continuedBySweep: strandedHoldContinuesAutomatically(action,
             strandedRuns.get(String(action.evidence?.latestRunId ?? "")) ?? null, issue.assigneeAgentId, at) } : null,
+        effectiveExecutionHold: effectiveHolds.get(issue.id) ?? null,
         agent: agent ? { status: agent.status, invokable: agent.invokable, updatedAt: agent.updatedAt } : null,
         companyPaused: company?.status === "paused",
         pauseHold,

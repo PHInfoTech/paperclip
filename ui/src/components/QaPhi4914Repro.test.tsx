@@ -11,10 +11,10 @@ const blocker = { recoveryActionId: "b500b0f8-7d38-4d3f-ba66-2e59e2970c66", runI
   cause: "legacy_execution_requires_reconciliation", canRetry: false, canContinue: false,
   nextAction: "Automatic recovery stopped. Recorded work is preserved; actions with unverified outcomes will not be repeated. Inspect the run before sending a new message to request continuation." };
 
-// Mirrors IssueDetail.tsx chat surface after PR #5.
+// Mirrors IssueDetail.tsx chat surface at PR #5 head 3b36f667a1 (after F1 fix).
 function surface(issue: { interruption: any; executionBlocker: any; activeRecoveryAction: any }) {
   return renderToStaticMarkup(<>
-    {!issue.interruption && <ExecutionBlockerHold blocker={issue.executionBlocker} hasActiveRecoveryAction={Boolean(issue.activeRecoveryAction)} />}
+    {(!issue.interruption || issue.interruption.state === "resolved") && <ExecutionBlockerHold blocker={issue.executionBlocker} hasActiveRecoveryAction={Boolean(issue.activeRecoveryAction)} />}
     <ExecutionBlockerNotice presentation={issue.interruption} blockers={[]} canRetry={false} onRetry={() => {}} />
   </>);
 }

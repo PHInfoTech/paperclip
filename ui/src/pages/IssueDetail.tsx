@@ -8346,7 +8346,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               onRecoveryControlChange={setRetainedRecoveryOwnsRetry}
               action={issue.activeRecoveryAction ?? null} />
           )}
-          {resolvedDetailTab === "chat" && !issue.interruption && (
+          {resolvedDetailTab === "chat" && (!issue.interruption || issue.interruption.state === "resolved") && (
             <ExecutionBlockerHold className={shellSectionClass} blocker={issue.executionBlocker}
               hasActiveRecoveryAction={Boolean(issue.activeRecoveryAction)} />
           )}

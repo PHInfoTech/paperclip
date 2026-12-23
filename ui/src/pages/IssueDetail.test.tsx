@@ -3952,6 +3952,20 @@ describe("IssueDetail", () => {
     mockIssuesApi.update.mockReset();
   });
 
+  it("shows executionBlocker cause and next action when interruption is resolved and no recovery action is active (PHI-4911 QA F1)", async () => {
+    const interruption: NonNullable<Issue["interruption"]> = { intentId: "resolved-hold", responsibility: "system", state: "resolved",
+      canRetry: false, userAction: null, sourceRunIds: [], observedRunId: null } as NonNullable<Issue["interruption"]>;
+    const issue = createIssue({ status: "blocked", assigneeAgentId: "agent-1", activeRecoveryAction: null, interruption,
+      executionBlocker: { recoveryActionId: "b500b0f8", runId: null, agentId: null, cause: "legacy_execution_requires_reconciliation",
+        nextAction: "Automatic recovery stopped. Board member reconciles the legacy execution.", canRetry: false } as Issue["executionBlocker"],
+    });
+    mockIssuesApi.get.mockResolvedValue(issue);
+    await act(async () => renderIssueView());
+    await waitForAssertion(() => expect(container.querySelector('[data-testid="execution-blocker-hold"]')).not.toBeNull());
+    expect(container.textContent).toContain("legacy execution requires reconciliation");
+    expect(container.textContent).toContain("Automatic recovery stopped.");
+  });
+
   it.each(["verified", "unverified", "unverified-plain-http", "stale", "denied"] as const)("offers exactly one native export recovery control with %s preservation access or source", async mode => {
     // Plain-HTTP LAN and tailnet previews have no crypto.randomUUID.
     const originalCrypto = globalThis.crypto;

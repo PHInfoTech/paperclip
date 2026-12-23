@@ -3953,7 +3953,7 @@ describe("IssueDetail", () => {
   });
 
   it("shows executionBlocker cause and next action when interruption is resolved and no recovery action is active (PHI-4911 QA F1)", async () => {
-    const interruption: NonNullable<Issue["interruption"]> = { intentId: "resolved-hold", responsibility: "system", state: "resolved",
+    const interruption: NonNullable<Issue["interruption"]> = { intentId: "resolved-hold", responsibility: "system", state: "resolved", nextRetryAt: null,
       canRetry: false, userAction: null, sourceRunIds: [], observedRunId: null } as NonNullable<Issue["interruption"]>;
     const issue = createIssue({ status: "blocked", assigneeAgentId: "agent-1", activeRecoveryAction: null, interruption,
       executionBlocker: { recoveryActionId: "b500b0f8", runId: null, agentId: null, cause: "legacy_execution_requires_reconciliation",
